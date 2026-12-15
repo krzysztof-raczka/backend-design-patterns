@@ -156,7 +156,7 @@ Eight changes in work-management-service and one type in mtivity-web; every rule
 | 6 | `Features/Initiative/Query/GetInitiativeCustomisationDetails.cs` | Application | Fills tray weights and the summary weight |
 | 7 | `Features/Initiative/Query/GetInitiativeLoadUp.cs` | Application | Adds weights to the load-up response |
 | 8 | `tests/...Domain.UnitTests/...` | Tests | Value Object and calculator tests |
-| 9 | `apps/identity/lib/api/initiatives/initiativeLoadUpApi.types.ts` | mtivity-web | Response type |
+| 9 | `apps/identity/lib/api/initiatives/initiativeLoadUpApi.types.ts` | mtivity-web | Response types, a CLDR format helper and a number cell for the weight |
 
 Assumptions in the code, marked `ASSUMPTION`, until the open decisions are settled: a tray weighs its tray component plus the products placed on it; the customisation weighs its counted BoM rows times quantity plus all placed products; `permutation_bom_item.is_part_of_total_weight` decides what counts; unknown or mixed units give no value.
 
@@ -364,12 +364,14 @@ using Mtivity.WorkManagementService.Domain.Component.Interfaces;
 using Mtivity.WorkManagementService.Domain.Initiative.Interfaces;
 using Mtivity.WorkManagementService.Domain.Initiative.Services;
 using Mtivity.WorkManagementService.Domain.Permutation.Interfaces;
+using Mtivity.WorkManagementService.Domain.UnitOfMeasure.Enums;
 using Mtivity.WorkManagementService.Domain.UnitOfMeasure.Interfaces;
-using UnitOfMeasureEntity = Mtivity.WorkManagementService.Domain.UnitOfMeasure.Entities.UnitOfMeasure;
+using Mtivity.WorkManagementService.Features.Interfaces;
 
 namespace Mtivity.WorkManagementService.Features.Initiative.Query;
 
-public sealed record LoadedCustomisationWeights(CustomisationWeights Weights, UnitOfMeasureEntity? WeightUnit);
+// CldrUnit: the permutation weight unit's ECMA-402 unit (ADR-00025), null when the unit has no system meaning.
+public sealed record LoadedCustomisationWeights(CustomisationWeights Weights, string? CldrUnit);
 
 public interface ICustomisationWeightsLoader
 {
@@ -378,11 +380,12 @@ public interface ICustomisationWeightsLoader
 
 // Application layer, query side, read-only: loads the aggregates the Domain calculator needs and calls it.
 // No weight rule here: those are in CustomisationWeightCalculator.
-internal sealed class CustomisationWeightsLoader(
+public sealed class CustomisationWeightsLoader(
     IInitiativeRepository initiativeRepository,
     IPermutationRepository permutationRepository,
     IComponentRepository componentRepository,
-    IUnitOfMeasureRepository unitOfMeasureRepository) : ICustomisationWeightsLoader
+    IUnitOfMeasureRepository unitOfMeasureRepository,
+    IUnitOfMeasureReadService unitOfMeasureReadService) : ICustomisationWeightsLoader
 {
     public async Task<LoadedCustomisationWeights?> LoadAsync(Guid initiativeId, CancellationToken cancellationToken)
     {
@@ -404,16 +407,20 @@ internal sealed class CustomisationWeightsLoader(
         var units = await unitOfMeasureRepository.GetByIdsForCurrentTenantAsync(
             CustomisationWeightCalculator.RequiredUnitIds(initiative, permutation, components), cancellationToken);
 
+        // The cldr unit lives on in.system_unit_of_measure; the read service already joins it (ADR-00025 pt 5).
+        var weightUnits = await unitOfMeasureReadService.GetByTypesAsync([EUnitOfMeasureType.Weights], cancellationToken);
+        var cldrUnit = weightUnits.SingleOrDefault(unit => unit.Id == permutation.WeightUomId)?.CldrUnit;
+
         return new LoadedCustomisationWeights(
             CustomisationWeightCalculator.Calculate(initiative, permutation, components, units),
-            units.GetValueOrDefault(permutation.WeightUomId));
+            cldrUnit);
     }
 }
 ```
 
 ### 5. DI registration
 
-In `DependencyInjectionInstaller`, next to the read services (Scrutor scans handlers only). The interface is public so Infrastructure can register it; the class stays internal, so add `InternalsVisibleTo` for Infrastructure if Features does not already grant it, or make the class public.
+In `DependencyInjectionInstaller`, next to the read services. Scrutor only scans for handlers, so the loader is registered by hand; it is `public` so Infrastructure can see it.
 
 ```csharp
 serviceCollection.AddScoped<ICustomisationWeightsLoader, CustomisationWeightsLoader>();
@@ -421,7 +428,17 @@ serviceCollection.AddScoped<ICustomisationWeightsLoader, CustomisationWeightsLoa
 
 ### 6. Customisation details query
 
-Only the handler changes; the endpoint, query, validator and DTOs stay.
+The weight goes out as a number, with the CLDR unit once per response; mtivity-web formats it (ADR-00025 point 5). No unit symbol is used. The dimensions stay as they are (see below). The DTOs:
+
+```csharp
+// WeightCldrUnit: formats every Weight in the list (ADR-00025 pt 5); null = format as a plain decimal.
+public sealed record InitiativeCustomisationDetailsDto(IReadOnlyList<WeightsAndDimensionsItemDto> WeightsAndDimensions, string? WeightCldrUnit);
+
+// Weight: null = unknown (missing, or in another unit).
+public sealed record WeightsAndDimensionsItemDto(string Tray, ETrayLevel? TrayLevel, decimal? Weight, string Width, string Height, string Depth);
+```
+
+The handler:
 
 ```csharp
 internal sealed class GetInitiativeCustomisationDetailsQueryHandler(
@@ -430,9 +447,9 @@ internal sealed class GetInitiativeCustomisationDetailsQueryHandler(
     IInitiativeAccessChecker initiativeAccessChecker)
     : IQueryHandler<GetInitiativeCustomisationDetailsQuery, InitiativeCustomisationDetailsDto>
 {
-    // ASSUMPTION (Q6): the summary's width, height and depth keep the EN-1912 design values; its weight is calculated.
+    // The summary's width, height and depth keep the EN-1912 design values (dimensions are out of scope); its weight is calculated.
     private static readonly WeightsAndDimensionsItemDto CustomisationSummary =
-        new("Customisation", null, string.Empty, "620 mm", "1,850 mm", "420 mm");
+        new("Customisation", null, null, "620 mm", "1,850 mm", "420 mm");
 
     public async Task<Result<InitiativeCustomisationDetailsDto>> Handle(
         GetInitiativeCustomisationDetailsQuery query,
@@ -444,18 +461,18 @@ internal sealed class GetInitiativeCustomisationDetailsQueryHandler(
         var trays = await initiativeCustomisationReadService.GetTraysByInitiativeIdAsync(query.InitiativeId, cancellationToken);
         var loaded = await customisationWeightsLoader.LoadAsync(query.InitiativeId, cancellationToken);
 
-        var weightSymbol = loaded?.WeightUnit?.Symbol;
-        var trayWeights = loaded?.Weights.Trays.ToDictionary(tray => tray.Position, tray => tray.Weight)
+        IReadOnlyDictionary<short, Weight?> trayWeights = loaded?.Weights.Trays.ToDictionary(tray => tray.Position, tray => tray.Weight)
             ?? new Dictionary<short, Weight?>();
 
         return Result.Success(new InitiativeCustomisationDetailsDto(
-        [
-            .. trays.Select(tray => ToWeightsAndDimensionsItem(tray, FormatWeight(trayWeights.GetValueOrDefault(tray.Position), weightSymbol))),
-            CustomisationSummary with { Weight = FormatWeight(loaded?.Weights.Total, weightSymbol) },
-        ]));
+            [
+                .. trays.Select(tray => ToWeightsAndDimensionsItem(tray, trayWeights.GetValueOrDefault(tray.Position)?.Amount)),
+                CustomisationSummary with { Weight = loaded?.Weights.Total?.Amount },
+            ],
+            loaded?.CldrUnit));
     }
 
-    private static WeightsAndDimensionsItemDto ToWeightsAndDimensionsItem(InitiativeCustomisationTrayDto tray, string weight)
+    private static WeightsAndDimensionsItemDto ToWeightsAndDimensionsItem(InitiativeCustomisationTrayDto tray, decimal? weight)
     {
         var height = PermutationTray.EffectiveInnerHeight(tray.Position, tray.NumberOfTrays,
             trayInnerHeight: tray.TrayInnerHeight, componentInnerHeight: tray.InnerHeight);
@@ -476,9 +493,6 @@ internal sealed class GetInitiativeCustomisationDetailsQueryHandler(
         _ => ETrayLevel.Middle,
     };
 
-    // An unknown weight (missing, or in another unit: ADR-00025) shows as an empty cell, like a missing dimension.
-    private static string FormatWeight(Weight? weight, string? symbol) => FormatDimension(weight?.Amount, symbol);
-
     private static string FormatDimension(decimal? value, string? uomCode)
     {
         if (value is not { } dimension)
@@ -492,9 +506,11 @@ internal sealed class GetInitiativeCustomisationDetailsQueryHandler(
 
 Add `using Mtivity.WorkManagementService.Domain.UnitOfMeasure.ValueObjects;`.
 
+**Dimensions stay on the read model.** Width, height and depth still come from `GetTraysByInitiativeIdAsync`, pre-formatted with the component's unit code. The table therefore has two data paths: dimensions from the read model, weights from Domain aggregates. Moving the dimensions to the same aggregates, and to numbers formatted with their CLDR unit, is a follow-up.
+
 ### 7. Load-up query
 
-The response carries values, not text: mtivity-web formats them with the CLDR unit (ADR-00025 point 5). The CLDR unit comes from `IUnitOfMeasureReadService`, which the query side may use.
+The response carries numbers and the CLDR unit, never a unit symbol; mtivity-web formats them (ADR-00025 point 5). Each tray weight's `FloorIndex` equals the `floorIndex` of its floor in `LoadUpLayout`, which is how the frontend links them; `metadata.componentId` is not unique, because trays can share a component.
 
 ```csharp
 public sealed record InitiativeLoadUpDto(
@@ -505,15 +521,14 @@ public sealed record InitiativeLoadUpDto(
     short? LastPlanogramColorPriority,
     CustomisationWeightsDto? Weights);
 
-// Null amount = unknown (missing, or in another unit).
-public sealed record CustomisationWeightsDto(IReadOnlyList<TrayWeightDto> Trays, decimal? Total, string? UomSymbol, string? CldrUnit);
+// Null amount = unknown (missing, or in another unit). CldrUnit null = format as a plain decimal.
+public sealed record CustomisationWeightsDto(IReadOnlyList<TrayWeightDto> Trays, decimal? Total, string? CldrUnit);
 
 public sealed record TrayWeightDto(short FloorIndex, decimal? Weight);
 
 internal sealed class GetInitiativeLoadUpQueryHandler(
     IInitiativeCustomisationReadService initiativeCustomisationReadService,
     IBasecodeReadService basecodeReadService,
-    IUnitOfMeasureReadService unitOfMeasureReadService,
     ICustomisationWeightsLoader customisationWeightsLoader,
     IInitiativeAccessChecker initiativeAccessChecker)
     : IQueryHandler<GetInitiativeLoadUpQuery, InitiativeLoadUpDto>
@@ -537,20 +552,14 @@ internal sealed class GetInitiativeLoadUpQueryHandler(
             customisationLoadUp.LoadUpLayout,
             initiativeBasecodes,
             customisationLoadUp.LastPlanogramColorPriority,
-            loaded is null ? null : await ToWeightsDtoAsync(loaded, cancellationToken)));
+            loaded is null ? null : ToWeightsDto(loaded)));
     }
 
-    private async Task<CustomisationWeightsDto> ToWeightsDtoAsync(LoadedCustomisationWeights loaded, CancellationToken cancellationToken)
-    {
-        var weightUnits = await unitOfMeasureReadService.GetByTypesAsync([EUnitOfMeasureType.Weights], cancellationToken);
-        var cldrUnit = weightUnits.SingleOrDefault(unit => unit.Id == loaded.WeightUnit?.Id)?.CldrUnit;
-
-        return new CustomisationWeightsDto(
+    private static CustomisationWeightsDto ToWeightsDto(LoadedCustomisationWeights loaded) =>
+        new(
             [.. loaded.Weights.Trays.Select(tray => new TrayWeightDto(tray.Position, tray.Weight?.Amount))],
             loaded.Weights.Total?.Amount,
-            loaded.WeightUnit?.Symbol,
-            cldrUnit);
-    }
+            loaded.CldrUnit);
 }
 ```
 
@@ -604,13 +613,80 @@ The two query handlers get Features tests with a substituted `ICustomisationWeig
 
 ### 9. mtivity-web
 
-The customisation details tab needs no change: `WeightsAndDimensions.tsx` already shows the `weight` text from the API. Load-up gets the type; where the weights appear on screen waits for a design.
+Values are formatted with `Intl.NumberFormat` through React Aria's `useNumberFormatter`, the same way the BoM tab's `ERenderType.Number` cells do, so the app's locale applies. A value without a CLDR unit shows as a plain decimal.
+
+One helper for the format options, `apps/identity/app/components/unitsOfMeasure/cldrUnitFormat.ts` (new):
+
+```ts
+// ADR-00025 pt 5: a value with a system unit formats with its CLDR unit; without one, as a plain decimal.
+export const getCldrUnitFormatOptions = (cldrUnit: string | null | undefined): Intl.NumberFormatOptions =>
+  cldrUnit
+    ? { style: "unit", unit: cldrUnit, unitDisplay: "short", maximumFractionDigits: 2 }
+    : { maximumFractionDigits: 2 };
+```
+
+The permutation form's existing helper in `permutationUnitsOfMeasure.ts` builds the same options, so it calls this one:
+
+```ts
+export const getUnitOfMeasureFormatOptions = (
+  unitsOfMeasure: UnitOfMeasureDto[],
+  unitOfMeasureId: string,
+): Intl.NumberFormatOptions => getCldrUnitFormatOptions(findUnitOfMeasure(unitsOfMeasure, unitOfMeasureId)?.cldrUnit);
+```
+
+API types, `apps/identity/lib/api/initiatives/initiativeCustomisationApi.types.ts`:
+
+```ts
+export type InitiativeCustomisationWeightsAndDimensionsItem = Readonly<{
+  tray: string;
+  trayLevel: TrayLevel | null;
+  weight: number | null;
+  width: string;
+  height: string;
+  depth: string;
+}>;
+
+export type InitiativeCustomisationDetails = Readonly<{
+  weightsAndDimensions: InitiativeCustomisationWeightsAndDimensionsItem[];
+  weightCldrUnit: string | null;
+}>;
+```
+
+The Weights and Dimensions table, `WeightsAndDimensions.tsx`: the weight column becomes a number cell. `WeightsAndDimensions.types.ts` gets `weightCldrUnit: string | null`, and `CustomisationOverviewTab` passes it through.
+
+```tsx
+import { useMemo } from "react";
+import { getCldrUnitFormatOptions } from "../../../../../unitsOfMeasure/cldrUnitFormat";
+
+const getColumns = (
+  weightCldrUnit: string | null,
+): DataGridColumn<ActionsMap, InitiativeCustomisationWeightsAndDimensionsItem>[] => [
+  { label: "Tray", field: "tray", renderType: ERenderType.Custom, sizing: "dominant", render: renderTray },
+  {
+    label: "Weight",
+    field: "weight",
+    renderType: ERenderType.Number,
+    sizing: "short",
+    getCellProps: (item) => ({ value: item.weight, formatOptions: getCldrUnitFormatOptions(weightCldrUnit) }),
+  },
+  { label: "Width", field: "width", renderType: ERenderType.Text, sizing: "short" },
+  { label: "Height", field: "height", renderType: ERenderType.Text, sizing: "short" },
+  { label: "Depth", field: "depth", renderType: ERenderType.Text, sizing: "short" },
+];
+
+export function WeightsAndDimensions({ items, weightCldrUnit }: WeightsAndDimensionsProps) {
+  const columns = useMemo(() => getColumns(weightCldrUnit), [weightCldrUnit]);
+
+  return <DataGrid columns={columns} data={items} dataItemKey="tray" readonly frame={EDataGridFrame.None} />;
+}
+```
+
+Load-up types, `apps/identity/lib/api/initiatives/initiativeLoadUpApi.types.ts`; where the weights appear on screen waits for a design:
 
 ```ts
 export type CustomisationWeights = {
   trays: { floorIndex: number; weight: number | null }[];
   total: number | null;
-  uomSymbol: string | null;
   cldrUnit: string | null;
 };
 
@@ -618,6 +694,10 @@ export type InitiativeLoadUpDetails = {
   // …existing fields
   weights: CustomisationWeights | null;
 };
+
+// Linking a tray weight to its floor:
+const trayWeights = new Map(loadUp.weights?.trays.map((tray) => [tray.floorIndex, tray.weight]));
+const weight = trayWeights.get(floor.floorIndex) ?? null;
 ```
 
 ## Anti-patterns to avoid
@@ -640,7 +720,7 @@ export type InitiativeLoadUpDetails = {
 - [ ] Which flag decides if a component counts: `permutation_bom_item.is_part_of_total_weight` or `component.is_part_of_total_display_weight`?
 - [ ] Mixed or unlinked units: an empty cell, or a warning as well?
 - [ ] Load-up: weights from the last save (recommended), or live while dragging (the frontend would then add numbers)?
-- [ ] Summary row: weight only, or also the summary's width, height and depth?
+- [ ] Summary row: decided, weight only; dimensions stay on the read model for now.
 - [ ] A query slice using Domain repositories: note it in the PR, or record it in an ADR so it binds future work?
 - [ ] Load-up screen: is there a Figma frame for where the weights appear?
 - [ ] Ticket number for `feature/EN-xxxx` in work-management-service and mtivity-web.
